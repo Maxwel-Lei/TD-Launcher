@@ -1,0 +1,24 @@
+{
+  "manifest_version": "0.2",
+  "name": "td-launcher",
+  "display_name": "TD 工程启动器",
+  "version": "1.0.0",
+  "description": "让 Claude 使用 TD 工程启动器：列出和查找 TouchDesigner 工程、按工程规范新建工程（案例自动编号、带组件）、改状态和标注、规范检查、用 TD 打开、看水印同步状态、打官网上传包和交付包。",
+  "author": { "name": "Max Lei（TD学长）" },
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.js",
+    "mcp_config": { "command": "node", "args": ["${__dirname}/server/index.js"] }
+  },
+  "tools": [
+    { "name": "list_projects", "description": "列出 / 查找工程" },
+    { "name": "get_project", "description": "工程详情和规范检查" },
+    { "name": "create_project", "description": "按规范新建工程" },
+    { "name": "update_project", "description": "改状态、标签、备注等标注" },
+    { "name": "open_project", "description": "用 TouchDesigner 打开工程" },
+    { "name": "list_components", "description": "组件库和版本" },
+    { "name": "watermark_status", "description": "案例视频水印同步状态" },
+    { "name": "pack_project", "description": "打官网上传包 / 交付包" }
+  ],
+  "compatibility": { "platforms": ["win32"] }
+}

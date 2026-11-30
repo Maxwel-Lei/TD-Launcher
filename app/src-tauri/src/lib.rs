@@ -9,6 +9,9 @@ use std::time::UNIX_EPOCH;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_opener::OpenerExt;
 
+mod mcp;
+pub use mcp::run_mcp;
+
 /// 新建工程时创建的子文件夹（企划 §4）
 const SUBDIRS: &[&str] = &[
     "assets/images",
@@ -23,7 +26,7 @@ const SUBDIRS: &[&str] = &[
 /// Windows 不允许出现在文件名里的字符
 const BAD_CHARS: &[char] = &[':', '?', '*', '/', '\\', '<', '>', '|', '"'];
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct Project {
     path: String,
@@ -2799,6 +2802,30 @@ fn web_pack(root: String, path: String) -> Result<WebPack, String> {
 }
 
 /// 界面用来判断组件库里的路径还在不在："file" / "dir" / ""
+/// 界面把设置同步一份到 shared.json，给 MCP 模式（td-launcher.exe --mcp）读：
+/// 根目录、组件库、导入的工程、日期前缀开关、发过的最大案例编号（取两边较大的）
+#[tauri::command]
+fn share_settings(data: Value) -> Value {
+    let Some(dir) = mcp::data_dir() else { return json!({}) };
+    let mut cur = mcp::read_shared();
+    if !cur.is_object() {
+        cur = json!({});
+    }
+    if let Value::Object(m) = data {
+        for (k, v) in m {
+            if k == "caseHigh" {
+                let a = cur.get("caseHigh").and_then(|x| x.as_u64()).unwrap_or(0);
+                cur[k] = json!(a.max(v.as_u64().unwrap_or(0)));
+            } else {
+                cur[k] = v;
+            }
+        }
+    }
+    let _ = fs::create_dir_all(&dir);
+    let _ = fs::write(dir.join("shared.json"), serde_json::to_string_pretty(&cur).unwrap_or_default());
+    cur
+}
+
 #[tauri::command]
 fn path_kind(path: String) -> String {
     let p = Path::new(&path);
@@ -2819,7 +2846,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![scan_projects, inspect_import, set_thumb, list_templates, open_templates_dir, save_as_template, create_project, save_meta, open_project, reveal, delete_project, move_project, set_folder_icon, read_image, save_custom_logo, clear_custom_logo, custom_logo, list_user_themes, open_themes_dir, check_case, wm_scan, wm_probe, wm_render, wm_poster, wm_shrink, pack_order, web_pack, path_kind, component_version, wm_install_ffmpeg])
+        .invoke_handler(tauri::generate_handler![scan_projects, inspect_import, set_thumb, list_templates, open_templates_dir, save_as_template, create_project, save_meta, open_project, reveal, delete_project, move_project, set_folder_icon, read_image, save_custom_logo, clear_custom_logo, custom_logo, list_user_themes, open_themes_dir, check_case, wm_scan, wm_probe, wm_render, wm_poster, wm_shrink, pack_order, web_pack, path_kind, component_version, wm_install_ffmpeg, share_settings])
         .run(tauri::generate_context!())
         .expect("启动失败");
 }

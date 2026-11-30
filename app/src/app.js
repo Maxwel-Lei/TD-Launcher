@@ -37,7 +37,7 @@ const IS_WIN = /Windows/i.test(navigator.userAgent);
 // 设置：只记在这台电脑上
 const flag = (k, d) => { const v = localStorage.getItem(k); return v === null ? d : v === '1'; };
 const cfg = { folderIcon: flag('folderIcon', false), datePrefix: flag('datePrefix', true), autoOpen: flag('autoOpen', true), autoRescan: flag('autoRescan', true), autoWm: flag('autoWm', true), groupByFolder: flag('groupByFolder', true) };
-function setCfg(k, v) { cfg[k] = v; try { localStorage.setItem(k, v ? '1' : '0'); } catch (e) {} }
+function setCfg(k, v) { cfg[k] = v; try { localStorage.setItem(k, v ? '1' : '0'); } catch (e) {} if (k === 'datePrefix' && typeof shareSettings === 'function') shareSettings(); }
 
 /* ================= 主题 =================
    一个主题 = 一个 JSON 文件，里面有浅色（light）和深色（dark）两套颜色，格式见 docs/theme-spec.md。
@@ -217,6 +217,7 @@ async function scan({ quiet = false } = {}) {
     if (inner.size) { imports = imports.filter(x => !inner.has(x.path)); saveImports(); for (let i = list.length - 1; i >= 0; i--) if (inner.has(list[i].path)) list.splice(i, 1); }
     // 导入的工程按它原来所在的文件夹分组
     for (const p of list) if (p.external) { const rec = imports.find(x => x.path === p.path); p.group = (rec && rec.group) || '外部导入'; }
+    loadComps().catch(() => {}).finally(shareSettings);
     ui.live = new Set(list.map(p => p.path));
     ui.missingN = imports.filter(x => !ui.live.has(x.path)).length;
     ui.ignoredN = list.filter(p => ignored.has(p.path)).length;
@@ -1027,7 +1028,15 @@ $('#doRefresh').addEventListener('click', async () => { await scan(); if (!ui.er
 // 每个组件：src 是一个 .tox 文件或一个文件夹，新建时整个复制进工程的 tox 文件夹；
 // load 是文件夹里要自动载入的 .tox。清单会记进 project.json，由工程里的载入器在第一次打开时载入。
 let comps = null, compSel = new Set();
-function saveComps() { try { localStorage.setItem('components', JSON.stringify(comps.map(({ missing, ver, ...c }) => c))); } catch (e) {} }
+// 设置同步一份给 MCP 模式（td-launcher.exe --mcp）读；案例编号取两边较大的，MCP 建的工程和界面建的不会撞号
+let sharedHigh = 0;
+function shareSettings() {
+  const data = { root, imports: imports.map(x => x.path), datePrefix: cfg.datePrefix, caseHigh: Number(localStorage.getItem('caseHigh')) || 0 };
+  if (comps) data.components = comps.map(({ missing, ver, ...c }) => c);
+  invoke('share_settings', { data }).then(v => { sharedHigh = (v && v.caseHigh) || 0; }).catch(() => {});
+}
+function saveComps() { shareSettings();
+ try { localStorage.setItem('components', JSON.stringify(comps.map(({ missing, ver, ...c }) => c))); } catch (e) {} }
 // BTDR 正式版的位置：新版在 dev_ue5/btdr/release（versions 里按版本号存），旧的 release_BetterTDRender 停在 v0.5.1
 const BTDR_NEW = '03_BTDR/dev_ue5/btdr/release/BTDR.tox', BTDR_OLD = '03_BTDR/release_BetterTDRender/BTDR.tox';
 async function loadComps() {
@@ -1118,7 +1127,7 @@ function fillTypes() {
 }
 // 下一个没用过的案例编号：现有工程用过的、以前发过的（哪怕工程已删、已下架）都算用过
 function nextCaseNo() {
-  let hi = 0; try { hi = Number(localStorage.getItem('caseHigh')) || 0; } catch (e) {}
+  let hi = sharedHigh; try { hi = Math.max(hi, Number(localStorage.getItem('caseHigh')) || 0); } catch (e) {}
   for (const p of projects) {
     const a = ((p.meta && p.meta.caseId || '').match(/^case(\d+)$/) || [])[1], b = ((p.folder || '').match(/^CASE[\s_-]*(\d+)/i) || [])[1];
     hi = Math.max(hi, Number(a) || 0, Number(b) || 0);
