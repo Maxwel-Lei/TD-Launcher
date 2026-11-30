@@ -1027,7 +1027,9 @@ $('#doRefresh').addEventListener('click', async () => { await scan(); if (!ui.er
 // 每个组件：src 是一个 .tox 文件或一个文件夹，新建时整个复制进工程的 tox 文件夹；
 // load 是文件夹里要自动载入的 .tox。清单会记进 project.json，由工程里的载入器在第一次打开时载入。
 let comps = null, compSel = new Set();
-function saveComps() { try { localStorage.setItem('components', JSON.stringify(comps.map(({ missing, ...c }) => c))); } catch (e) {} }
+function saveComps() { try { localStorage.setItem('components', JSON.stringify(comps.map(({ missing, ver, ...c }) => c))); } catch (e) {} }
+// BTDR 正式版的位置：新版在 dev_ue5/btdr/release（versions 里按版本号存），旧的 release_BetterTDRender 停在 v0.5.1
+const BTDR_NEW = '03_BTDR/dev_ue5/btdr/release/BTDR.tox', BTDR_OLD = '03_BTDR/release_BetterTDRender/BTDR.tox';
 async function loadComps() {
   if (!comps) {
     try { const v = JSON.parse(localStorage.getItem('components') || 'null'); if (Array.isArray(v)) comps = v; } catch (e) {}
@@ -1035,17 +1037,30 @@ async function loadComps() {
       if (!root) return;
       comps = [{ id: 'thumbnail', name: '缩略图截取', src: 'builtin:thumbnail', load: [], on: true }];
       // 第一次：按库里现成的位置找一遍，找到的才加进来
-      const guess = [['TDMCP', '00_Library/TDMCP/TDMCP.tox', [], true], ['Mediapipe', '00_Library/Mediapipe_release_0.6.0/toxes', ['MediaPipe.tox', 'hand_tracking.tox'], false], ['BTDR', '03_BTDR/release_BetterTDRender/BTDR.tox', [], false]];
+      const guess = [['TDMCP', '00_Library/TDMCP/TDMCP.tox', [], true], ['Mediapipe', '00_Library/Mediapipe_release_0.6.0/toxes', ['MediaPipe.tox', 'hand_tracking.tox'], false], ['BTDR', BTDR_NEW, [], false], ['BTDR', BTDR_OLD, [], false]];
       for (const [name, rel, load, on] of guess) {
         const src = root.replace(/[\\/]+$/, '') + '/' + rel;
+        if (comps.some(c => c.id === name)) continue;
         if (await invoke('path_kind', { path: src }).catch(() => '')) comps.push({ id: name, name, src, load, on });
       }
       saveComps();
     }
   }
-  for (const c of comps) c.missing = !c.src.startsWith('builtin:') && !(await invoke('path_kind', { path: c.src }).catch(() => ''));
+  // 以前记的是旧版 BTDR 的位置：新版在的话自动换过去
+  if (root) {
+    const r = root.replace(/[\\/]+$/, '') + '/';
+    for (const c of comps) {
+      if (normPath(c.src) === normPath(r + BTDR_OLD) && await invoke('path_kind', { path: r + BTDR_NEW }).catch(() => '')) { c.src = r + BTDR_NEW; saveComps(); }
+    }
+  }
+  for (const c of comps) {
+    c.missing = !c.src.startsWith('builtin:') && !(await invoke('path_kind', { path: c.src }).catch(() => ''));
+    // 实际会复制哪一版：库里同名组件取版本号最高的
+    c.ver = (!c.missing && /\.tox$/i.test(c.src)) ? await invoke('component_version', { path: c.src }).catch(() => null) : null;
+  }
 }
-const compNote = c => c.src.startsWith('builtin:') ? '软件自带 · 保存工程时自动截一张预览图' : c.missing ? '找不到文件：' + c.src : shortPath(c.src) + (c.load && c.load.length ? ' · 自动载入 ' + c.load.join('、') : '');
+const compNote = c => c.src.startsWith('builtin:') ? '软件自带 · 保存工程时自动截一张预览图' : c.missing ? '找不到文件：' + c.src
+  : (c.ver && c.ver.version ? 'v' + c.ver.version + ' · ' + shortPath(c.ver.path) : c.ver ? '未标版本号 · ' + shortPath(c.ver.path) : shortPath(c.src)) + (c.load && c.load.length ? ' · 自动载入 ' + c.load.join('、') : '');
 function renderNpComps() {
   $('#npComps').innerHTML = (comps || []).map(c => `<label class="comp-row"><input type="checkbox" data-comp="${esc(c.id)}"${compSel.has(c.id) ? ' checked' : ''}${c.missing ? ' disabled' : ''}><span>${esc(c.name)}</span><span></span><span class="sub${c.missing ? ' bad' : ''}">${esc(compNote(c))}</span></label>`).join('') || '<div class="set-info">组件库是空的，可以在设置里添加</div>';
 }

@@ -843,6 +843,83 @@ fn copy_all(src: &Path, dst: &Path) -> Result<(), String> {
     }
 }
 
+/// 组件文件名里的版本号：BTDR_0.9.8.tox → ("BTDR", [0,9,8])；没有版本号 → (原名, None)
+fn split_version(stem: &str) -> (String, Option<Vec<u32>>) {
+    for (i, ch) in stem.char_indices().rev() {
+        if ch == '_' || ch == '-' || ch == ' ' {
+            let tail = stem[i + 1..].trim_start_matches(['v', 'V']);
+            if let Some(v) = parse_ver(tail) {
+                return (stem[..i].to_string(), Some(v));
+            }
+        }
+    }
+    (stem.to_string(), None)
+}
+
+fn parse_ver(s: &str) -> Option<Vec<u32>> {
+    if s.is_empty() || !s.chars().next()?.is_ascii_digit() {
+        return None;
+    }
+    s.split('.').map(|p| p.parse::<u32>().ok()).collect()
+}
+
+fn ver_str(v: &[u32]) -> String {
+    v.iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".")
+}
+
+/// 组件按「名称 + 取最新版本」查找：在 .tox 所在文件夹和旁边的 versions 文件夹里，
+/// 找同名带版本号的文件（BTDR_0.9.8.tox、BTDR-v1.2.tox），取版本号最高的。
+/// 设置里记的那个文件本身没写版本号、而且比最高版本还新（改过没另存版本），就用它本身。
+/// 返回（实际要复制的文件，版本号，复制进工程用的文件名）
+fn resolve_component(src: &Path) -> (PathBuf, Option<String>, String) {
+    let fname = src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let is_tox = src.is_file() && fname.to_lowercase().ends_with(".tox");
+    if !is_tox {
+        return (src.to_path_buf(), None, fname);
+    }
+    let stem = &fname[..fname.len() - 4];
+    let (base, own) = split_version(stem);
+    let parent = src.parent().unwrap_or(Path::new("."));
+    let mut best: Option<(Vec<u32>, PathBuf)> = own.clone().map(|v| (v, src.to_path_buf()));
+    for d in [parent.to_path_buf(), parent.join("versions")] {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if !n.to_lowercase().ends_with(".tox") || !e.path().is_file() {
+                continue;
+            }
+            let (b, v) = split_version(&n[..n.len() - 4]);
+            if let Some(v) = v {
+                if b.eq_ignore_ascii_case(&base) && best.as_ref().map_or(true, |(bv, _)| v > *bv) {
+                    best = Some((v, e.path()));
+                }
+            }
+        }
+    }
+    let out_name = format!("{}.tox", base);
+    match best {
+        Some((v, p)) => {
+            let mt = |q: &Path| fs::metadata(q).and_then(|m| m.modified()).ok();
+            if own.is_none() && p != src {
+                if let (Some(a), Some(b)) = (mt(src), mt(&p)) {
+                    if a > b + std::time::Duration::from_secs(60) {
+                        return (src.to_path_buf(), None, out_name);
+                    }
+                }
+            }
+            (p, Some(ver_str(&v)), out_name)
+        }
+        None => (src.to_path_buf(), None, out_name),
+    }
+}
+
+/// 界面上显示：这个组件新建时实际会复制哪个文件、哪个版本
+#[tauri::command]
+fn component_version(path: String) -> Value {
+    let (p, v, _) = resolve_component(Path::new(&path));
+    json!({ "path": p.to_string_lossy(), "version": v })
+}
+
 /// 把勾选的组件复制进工程的 tox 文件夹，返回要记进 project.json 的清单。
 /// 工程里的载入器第一次打开时按这份清单把 files 里的 .tox 载入，然后把 loaded 改成 true。
 fn install_components(dir: &Path, comps: &[(String, PathBuf, Vec<String>)]) -> Result<Vec<Value>, String> {
@@ -856,9 +933,14 @@ fn install_components(dir: &Path, comps: &[(String, PathBuf, Vec<String>)]) -> R
         if !src.exists() {
             return Err(format!("组件「{}」的文件找不到了：{}", name, src.display()));
         }
-        let fname = src.file_name().map(|n| n.to_string_lossy().to_string()).ok_or("组件路径不对")?;
+        // .tox 组件取库里版本号最高的那份，复制进来统一叫「名称.tox」，载入器里的名字不随版本变
+        let (real, version, fname) = resolve_component(src);
+        if fname.is_empty() {
+            return Err("组件路径不对".into());
+        }
         let dst = tox.join(&fname);
-        copy_all(src, &dst)?;
+        copy_all(&real, &dst)?;
+        let src = &real;
         let files: Vec<String> = if src.is_file() {
             vec![format!("tox/{}", fname)]
         } else {
@@ -868,7 +950,11 @@ fn install_components(dir: &Path, comps: &[(String, PathBuf, Vec<String>)]) -> R
                 .map(|l| format!("tox/{}/{}", fname, l))
                 .collect()
         };
-        out.push(json!({ "name": name, "files": files, "loaded": false }));
+        let mut entry = json!({ "name": name, "files": files, "loaded": false, "source": src.to_string_lossy() });
+        if let Some(v) = version {
+            entry["version"] = json!(v);
+        }
+        out.push(entry);
     }
     Ok(out)
 }
@@ -1802,6 +1888,41 @@ mod tests {
         assert_eq!(strip_version("plain"), "plain");
     }
     #[test]
+    fn component_latest_version() {
+        let base = tmp("compver");
+        let rel = base.join("release");
+        fs::create_dir_all(rel.join("versions")).unwrap();
+        fs::write(rel.join("BTDR.tox"), b"working").unwrap();
+        for n in ["BTDR_0.8.0.tox", "BTDR_0.9.8.tox", "BTDR_0.10.1.tox", "BTDR_Shell_0.11.0.tox", "BTDR_Example_0.12.0.tox"] {
+            fs::write(rel.join("versions").join(n), n.as_bytes()).unwrap();
+        }
+        // 同文件夹里也可以直接放带版本号的
+        fs::write(rel.join("BTDR-v0.9.9.tox"), b"x").unwrap();
+        // 版本号按数字比：0.10.1 > 0.9.9；Shell / Example 不算同名
+        let (p, v, name) = resolve_component(&rel.join("BTDR.tox"));
+        assert_eq!(v.as_deref(), Some("0.10.1"));
+        assert!(p.ends_with("versions/BTDR_0.10.1.tox"));
+        assert_eq!(name, "BTDR.tox");
+        // 设置里指向的是旧版本号文件，也会换成最新
+        let (_, v2, name2) = resolve_component(&rel.join("versions/BTDR_0.8.0.tox"));
+        assert_eq!((v2.as_deref(), name2.as_str()), (Some("0.10.1"), "BTDR.tox"));
+        // 没有任何版本号文件：原样
+        fs::write(base.join("TDMCP.tox"), b"m").unwrap();
+        let (p3, v3, n3) = resolve_component(&base.join("TDMCP.tox"));
+        assert_eq!((p3, v3, n3.as_str()), (base.join("TDMCP.tox"), None, "TDMCP.tox"));
+        assert_eq!(split_version("Mediapipe_release_0.6.0"), ("Mediapipe_release".to_string(), Some(vec![0, 6, 0])));
+        // 新建工程：复制的是最新版，project.json 记下版本号
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let c = create_project_at(root.to_string_lossy().to_string(), "T".into(), "T".into(), "x".into(), None, None, vec![("BTDR".into(), rel.join("BTDR.tox"), vec![])], false).unwrap();
+        let dir = PathBuf::from(&c.path);
+        assert_eq!(fs::read(dir.join("tox/BTDR.tox")).unwrap(), b"BTDR_0.10.1.tox");
+        let meta = read_meta(&dir).unwrap();
+        assert_eq!(meta["components"][0]["version"], json!("0.10.1"));
+        assert_eq!(meta["components"][0]["files"], json!(["tox/BTDR.tox"]));
+    }
+
+    #[test]
     fn components_and_case() {
         let base = tmp("comps");
         let root = base.join("root");
@@ -2576,7 +2697,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![scan_projects, inspect_import, set_thumb, list_templates, open_templates_dir, save_as_template, create_project, save_meta, open_project, reveal, delete_project, move_project, set_folder_icon, read_image, save_custom_logo, clear_custom_logo, custom_logo, list_user_themes, open_themes_dir, check_case, wm_scan, wm_probe, wm_render, wm_poster, wm_shrink, pack_order, web_pack, path_kind])
+        .invoke_handler(tauri::generate_handler![scan_projects, inspect_import, set_thumb, list_templates, open_templates_dir, save_as_template, create_project, save_meta, open_project, reveal, delete_project, move_project, set_folder_icon, read_image, save_custom_logo, clear_custom_logo, custom_logo, list_user_themes, open_themes_dir, check_case, wm_scan, wm_probe, wm_render, wm_poster, wm_shrink, pack_order, web_pack, path_kind, component_version])
         .run(tauri::generate_context!())
         .expect("启动失败");
 }
