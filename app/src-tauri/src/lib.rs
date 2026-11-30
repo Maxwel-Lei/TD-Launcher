@@ -2184,8 +2184,51 @@ fn quiet(cmd: &mut std::process::Command) -> &mut std::process::Command {
     cmd
 }
 
-/// 找 ffmpeg：只查固定位置（含之前加水印脚本下载到 根目录\_tools 的那份），最后试 PATH
-fn find_ffmpeg(root: &Path) -> Option<PathBuf> {
+/// 一份 ffmpeg 能干什么：有没有 H.264 编码器（libx264 / NVIDIA 的 h264_nvenc）和 aac。
+/// TouchDesigner 自带的那份是精简版，没有 H.264，不能用来加水印
+#[derive(Clone, Default)]
+struct FfCaps {
+    x264: bool,
+    nvenc: bool,
+    aac: bool,
+}
+
+fn ff_caps(ff: &Path) -> Option<FfCaps> {
+    let out = quiet(std::process::Command::new(ff).args(["-hide_banner", "-encoders"])).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let t = String::from_utf8_lossy(&out.stdout);
+    let has = |n: &str| t.lines().any(|l| l.split_whitespace().nth(1) == Some(n));
+    Some(FfCaps { x264: has("libx264"), nvenc: has("h264_nvenc"), aac: has("aac") })
+}
+
+/// 同一份 ffmpeg 不用每次都问一遍能力
+fn ff_caps_cached(ff: &Path) -> Option<FfCaps> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, Option<FfCaps>>>> = OnceLock::new();
+    let m = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(v) = m.lock().ok().and_then(|g| g.get(ff).cloned()) {
+        return v;
+    }
+    let v = ff_caps(ff);
+    if let Ok(mut g) = m.lock() {
+        g.insert(ff.to_path_buf(), v.clone());
+    }
+    v
+}
+
+/// 一个文件夹下面「带版本号的子文件夹/ffmpeg.exe」，新版本排前面（剪映装在 JianyingPro\11.8.0.xxx\ 里）
+fn versioned_children(dir: &Path, exe: &str) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path().join(exe)).collect()).unwrap_or_default();
+    v.sort_by_key(|p| std::cmp::Reverse(mtime(p)));
+    v
+}
+
+/// 所有可能有 ffmpeg 的位置，按优先级排：根目录 _tools、winget / scoop / choco 装的、常见安装位置，
+/// 最后是别的软件自带的（剪映）。TouchDesigner 自带的也列上，但没有 H.264 会被跳过
+fn ffmpeg_candidates(root: &Path) -> Vec<PathBuf> {
     let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
     let mut c: Vec<PathBuf> = Vec::new();
     for base in [root.join("_tools"), root.join(WM_DIR).join("_tools")] {
@@ -2201,14 +2244,86 @@ fn find_ffmpeg(root: &Path) -> Option<PathBuf> {
             c.push(PathBuf::from(v).join(tail).join(exe));
         }
     }
+    // winget 装的 Gyan.FFmpeg 有时没有 Links 快捷方式，直接去包目录里找
+    if let Ok(v) = std::env::var("LOCALAPPDATA") {
+        let pk = PathBuf::from(v).join("Microsoft/WinGet/Packages");
+        if let Ok(rd) = fs::read_dir(&pk) {
+            for e in rd.flatten().filter(|e| e.file_name().to_string_lossy().to_lowercase().contains("ffmpeg")) {
+                for inner in fs::read_dir(e.path()).map(|r| r.flatten().map(|x| x.path()).collect::<Vec<_>>()).unwrap_or_default() {
+                    c.push(inner.join("bin").join(exe));
+                }
+            }
+        }
+    }
     for d in ["C:/ffmpeg/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
         c.push(PathBuf::from(d).join(exe));
     }
-    if let Some(p) = c.into_iter().find(|p| p.is_file()) {
-        return Some(p);
+    if cfg!(windows) {
+        for drive in ["C", "D", "E", "F"] {
+            for pf in ["Program Files", "Program Files (x86)"] {
+                let base = PathBuf::from(format!("{}:/{}", drive, pf));
+                c.extend(versioned_children(&base.join("JianyingPro"), exe));
+                c.extend(versioned_children(&base.join("Derivative"), &format!("bin/{}", exe)));
+            }
+        }
     }
-    let ok = quiet(std::process::Command::new("ffmpeg").arg("-version")).output().map(|o| o.status.success()).unwrap_or(false);
-    ok.then(|| PathBuf::from("ffmpeg"))
+    c
+}
+
+/// 找一份能加水印的 ffmpeg：要有 aac，还要有 libx264 或 NVIDIA 编码器
+fn find_ffmpeg(root: &Path) -> Option<PathBuf> {
+    let usable = |p: &Path| ff_caps_cached(p).map_or(false, |c| c.aac && (c.x264 || c.nvenc));
+    let mut seen = std::collections::HashSet::new();
+    for p in ffmpeg_candidates(root) {
+        if p.is_file() && seen.insert(p.clone()) && usable(&p) {
+            return Some(p);
+        }
+    }
+    let path = PathBuf::from("ffmpeg");
+    usable(&path).then_some(path)
+}
+
+/// 视频编码参数：有 libx264 用它，没有就用 NVIDIA 显卡编码。rate：None 是按画质，Some(码率) 是按体积压
+fn h264_args(ff: &Path, rate: Option<i64>) -> Vec<Vec<String>> {
+    let caps = ff_caps_cached(ff).unwrap_or_default();
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let mut out = Vec::new();
+    match rate {
+        None => {
+            if caps.nvenc {
+                out.push(s(&["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "21", "-b:v", "0"]));
+            }
+            if caps.x264 || !caps.nvenc {
+                out.push(s(&["-c:v", "libx264", "-preset", "medium", "-crf", "20"]));
+            }
+        }
+        Some(v) => {
+            let (mx, buf) = (((v as f64) * 1.15) as i64, v * 2);
+            if caps.x264 || !caps.nvenc {
+                out.push(s(&["-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p", "-b:v", &v.to_string(), "-maxrate", &mx.to_string(), "-bufsize", &buf.to_string()]));
+            }
+            if caps.nvenc {
+                out.push(s(&["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-pix_fmt", "yuv420p", "-b:v", &v.to_string(), "-maxrate", &mx.to_string(), "-bufsize", &buf.to_string()]));
+            }
+        }
+    }
+    out
+}
+
+/// 一键装 ffmpeg：用 Windows 自带的 winget 装 Gyan.FFmpeg（官方推荐的 Windows 版本）
+#[tauri::command(async)]
+fn wm_install_ffmpeg(root: String) -> Result<String, String> {
+    if !cfg!(windows) {
+        return Err("只有 Windows 能一键安装；Mac 上用 brew install ffmpeg".into());
+    }
+    let out = quiet(std::process::Command::new("winget").args(["install", "-e", "--id", "Gyan.FFmpeg", "--accept-source-agreements", "--accept-package-agreements", "--silent", "--disable-interactivity"]))
+        .output()
+        .map_err(|_| "这台电脑上没有 winget（Windows 应用安装程序），请到 ffmpeg.org 下载后放进 根目录\\_tools".to_string())?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+    match find_ffmpeg(Path::new(&root)) {
+        Some(p) => Ok(p.to_string_lossy().to_string()),
+        None => Err(format!("安装没成功：{}", text.lines().filter(|l| !l.trim().is_empty()).last().unwrap_or("winget 没有返回信息"))),
+    }
 }
 
 fn wm_out_path(base: &Path, rel: &str) -> PathBuf {
@@ -2317,13 +2432,12 @@ fn wm_render(job: WmJob) -> Result<String, String> {
     let tmp = out.with_extension("part.mp4");
     let (cw, ch, ix, iy, iw, ih) = (job.cw, job.ch, job.ix, job.iy, job.iw, job.ih);
     let fc = format!("[0:v]scale={iw}:{ih}:force_original_aspect_ratio=decrease:flags=lanczos,setsar=1,pad={cw}:{ch}:trunc(({ix}+({iw}-iw)/2)/2)*2:trunc(({iy}+({ih}-ih)/2)/2)*2:color=0x0A0A0A[v];[v][1:v]overlay=0:0,format=yuv420p[o]");
-    let encoders: [&[&str]; 2] = [&["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "21", "-b:v", "0"], &["-c:v", "libx264", "-preset", "medium", "-crf", "20"]];
     let mut last = String::new();
     let mut ok = false;
-    for enc in encoders {
+    for enc in h264_args(&ff, None) {
         let mut cmd = std::process::Command::new(&ff);
         cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(&src).arg("-i").arg(&ov);
-        cmd.args(["-filter_complex", &fc, "-map", "[o]", "-map", "0:a?"]).args(enc);
+        cmd.args(["-filter_complex", &fc, "-map", "[o]", "-map", "0:a?"]).args(&enc);
         cmd.args(["-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart"]).arg(&tmp);
         match quiet(&mut cmd).output() {
             Ok(o) if o.status.success() => {
@@ -2423,14 +2537,22 @@ fn wm_shrink(root: String, rel: String) -> Result<u64, String> {
     for margin in [0.93, 0.85, 0.75] {
         let total = (WEB_VIDEO_MAX as f64 * 8.0 * margin / dur) as i64;
         let v = (total - 128_000).max(200_000);
-        let mut cmd = std::process::Command::new(&ff);
-        cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(&out);
-        cmd.args(["-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p", "-b:v", &v.to_string(), "-maxrate", &((v as f64 * 1.15) as i64).to_string(), "-bufsize", &(v * 2).to_string()]);
-        cmd.args(["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"]).arg(&tmp);
-        let res = quiet(&mut cmd).output().map_err(|e| e.to_string())?;
-        if !res.status.success() {
+        let mut err = String::new();
+        let mut done = false;
+        for enc in h264_args(&ff, Some(v)) {
+            let mut cmd = std::process::Command::new(&ff);
+            cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(&out).args(&enc);
+            cmd.args(["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"]).arg(&tmp);
+            let res = quiet(&mut cmd).output().map_err(|e| e.to_string())?;
+            if res.status.success() {
+                done = true;
+                break;
+            }
+            err = String::from_utf8_lossy(&res.stderr).lines().last().unwrap_or("").to_string();
+        }
+        if !done {
             let _ = fs::remove_file(&tmp);
-            return Err(format!("ffmpeg 没能压缩：{}", String::from_utf8_lossy(&res.stderr).lines().last().unwrap_or("")));
+            return Err(format!("ffmpeg 没能压缩：{}", err));
         }
         let size = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(u64::MAX);
         if size <= WEB_VIDEO_MAX {
@@ -2697,7 +2819,7 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![scan_projects, inspect_import, set_thumb, list_templates, open_templates_dir, save_as_template, create_project, save_meta, open_project, reveal, delete_project, move_project, set_folder_icon, read_image, save_custom_logo, clear_custom_logo, custom_logo, list_user_themes, open_themes_dir, check_case, wm_scan, wm_probe, wm_render, wm_poster, wm_shrink, pack_order, web_pack, path_kind, component_version])
+        .invoke_handler(tauri::generate_handler![scan_projects, inspect_import, set_thumb, list_templates, open_templates_dir, save_as_template, create_project, save_meta, open_project, reveal, delete_project, move_project, set_folder_icon, read_image, save_custom_logo, clear_custom_logo, custom_logo, list_user_themes, open_themes_dir, check_case, wm_scan, wm_probe, wm_render, wm_poster, wm_shrink, pack_order, web_pack, path_kind, component_version, wm_install_ffmpeg])
         .run(tauri::generate_context!())
         .expect("启动失败");
 }

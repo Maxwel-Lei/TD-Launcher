@@ -1317,7 +1317,10 @@ const wm = { scan: null, busy: false, cur: '', curWhat: '', errs: {}, info: {}, 
 function renderWm() {
   const s = wm.scan; if (!s || !$('#wm').classList.contains('on')) return;
   const todo = s.items.filter(i => !i.done).length, note = $('#wNote');
-  note.hidden = !!s.ffmpeg; note.textContent = s.ffmpeg ? '' : '这台电脑上没找到 ffmpeg，加水印要用它。装好（或放到 根目录/_tools 里）后再点同步。';
+  // 找到了就小字写一下用的是哪份；没找到给一键安装
+  note.hidden = false;
+  if (s.ffmpeg) { note.className = 'ann-intro'; note.textContent = '用的 ffmpeg：' + shortPath(s.ffmpeg) + (/jianying/i.test(s.ffmpeg) ? '（剪映自带，剪映升级后可能要重新找；想稳定可以装一份独立的）' : ''); }
+  else { note.className = 'ann-intro bad'; note.innerHTML = wm.installing ? '正在用 winget 安装 ffmpeg，要一两分钟…' : '这台电脑上没找到能用的 ffmpeg，加水印要用它。<button type="button" class="linkish" id="wInstall">一键安装 ffmpeg</button> 或者自己下载放到 根目录/_tools 里。'; }
   const webName = n => /^case\d{2,}_[a-z0-9]+(-[a-z0-9]+){0,3}_(16x9|9x16|3x4|4x3)(_v\d+)?$/.test(n);
   $('#wList').innerHTML = s.items.length ? `<div class="ann-sec">${s.items.map(i => {
     const big = i.done && i.size > 30 * 1048576, busy = wm.cur === i.rel;
@@ -1365,6 +1368,13 @@ async function openWm() {
 }
 $('#openWm').addEventListener('click', openWm);
 $('#wGo').addEventListener('click', () => wmSync());
+$('#wNote').addEventListener('click', async e => {
+  if (e.target.id !== 'wInstall' || wm.installing) return;
+  wm.installing = true; renderWm();
+  try { const p = await invoke('wm_install_ffmpeg', { root }); toast('ffmpeg 装好了：' + shortPath(p)); wm.scan = await invoke('wm_scan', { root, create: false }); }
+  catch (er) { toast(String(er)); }
+  wm.installing = false; renderWm();
+});
 $('#wList').addEventListener('change', e => { if (e.target.id === 'wAt') wm.at = Math.max(0, Number(e.target.value) || 0); });
 $('#wList').addEventListener('click', async e => {
   const d = e.target.dataset || {}, rel = d.wmShrink || d.wmPoster; if (!rel || wm.busy) return;
