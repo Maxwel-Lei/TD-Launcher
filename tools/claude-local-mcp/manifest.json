@@ -1,0 +1,23 @@
+{
+  "manifest_version": "0.2",
+  "name": "claude-local-mcp",
+  "display_name": "本地命令行（PowerShell）",
+  "version": "1.0.0",
+  "description": "让 Claude 在这台 Windows 电脑上跑 PowerShell 命令：装软件、编译打包、跑 ffmpeg、长任务放后台。权限很大，建议保持每次调用前确认。",
+  "author": { "name": "Max Lei" },
+  "server": {
+    "type": "node",
+    "entry_point": "server/index.js",
+    "mcp_config": {
+      "command": "node",
+      "args": ["${__dirname}/server/index.js"]
+    }
+  },
+  "tools": [
+    { "name": "run_powershell", "description": "跑一条 PowerShell 命令，返回输出和退出码" },
+    { "name": "start_job", "description": "后台跑长任务（编译、打包、转码）" },
+    { "name": "job_status", "description": "查看后台任务进度和输出" },
+    { "name": "stop_job", "description": "结束后台任务" }
+  ],
+  "compatibility": { "platforms": ["win32"] }
+}
