@@ -2229,11 +2229,18 @@ fn versioned_children(dir: &Path, exe: &str) -> Vec<PathBuf> {
     v
 }
 
-/// 所有可能有 ffmpeg 的位置，按优先级排：根目录 _tools、winget / scoop / choco 装的、常见安装位置，
+/// 所有可能有 ffmpeg 的位置，按优先级排：软件自带的、根目录 _tools、winget / scoop / choco 装的、常见安装位置，
 /// 最后是别的软件自带的（剪映）。TouchDesigner 自带的也列上，但没有 H.264 会被跳过
 fn ffmpeg_candidates(root: &Path) -> Vec<PathBuf> {
     let exe = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
     let mut c: Vec<PathBuf> = Vec::new();
+    // 软件自带的那份（安装包里 resources\ffmpeg）最优先
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(d) = exe_path.parent() {
+            c.push(d.join("resources").join("ffmpeg").join(exe));
+        }
+    }
+    c.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources").join("ffmpeg").join(exe));
     for base in [root.join("_tools"), root.join(WM_DIR).join("_tools")] {
         if let Ok(rd) = fs::read_dir(&base) {
             for e in rd.flatten() {

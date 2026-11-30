@@ -43,7 +43,8 @@
     ],
     "resources": [
       "resources/template/*",
-      "resources/components/*"
+      "resources/components/*",
+      "resources/ffmpeg/*"
     ]
   }
 }
