@@ -719,7 +719,14 @@ fn copy_template(tpl: &Path, dir: &Path, name: &str) -> Result<Option<PathBuf>, 
     Ok(Some(dst))
 }
 
-/// 把一个工程存成模板：只存文件夹结构（空文件夹）和最新的主 .toe，素材和导出的文件不带
+/// 是不是 Ableton Live 工程文件夹：有 Ableton Project Info 子文件夹，或者第一层有 .als
+fn is_live_project(dir: &Path) -> bool {
+    dir.join("Ableton Project Info").is_dir()
+        || fs::read_dir(dir).map(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().to_lowercase().ends_with(".als"))).unwrap_or(false)
+}
+
+/// 把一个工程存成模板：只存文件夹结构（空文件夹）和最新的主 .toe，素材和导出的文件不带；
+/// 工程里的 Ableton Live 工程文件夹整个带上（Live+TD 模板）
 fn save_template_at(templates: &Path, project: &Path, name: &str) -> Result<(), String> {
     let name = safe_name(name)?;
     let dst = templates.join(&name);
@@ -739,6 +746,12 @@ fn save_template_at(templates: &Path, project: &Path, name: &str) -> Result<(), 
                 continue;
             }
             let to = dst.join(&n);
+            // Ableton Live 工程文件夹（里面有 Ableton Project Info 或 .als）整个带上，Live+TD 模板要用
+            if is_live_project(&e.path()) {
+                let mut count = 0;
+                let _ = copy_tree(&e.path(), &to, depth + 1, &mut count);
+                continue;
+            }
             if fs::create_dir_all(&to).is_ok() {
                 dirs_only(&e.path(), &to, depth + 1);
             }
@@ -1923,6 +1936,25 @@ mod tests {
         let meta = read_meta(&dir).unwrap();
         assert_eq!(meta["components"][0]["version"], json!("0.10.1"));
         assert_eq!(meta["components"][0]["files"], json!(["tox/BTDR.tox"]));
+    }
+
+    #[test]
+    fn template_keeps_live_project() {
+        let base = tmp("tpl_live");
+        let proj = base.join("proj");
+        fs::create_dir_all(proj.join("assets/audio")).unwrap();
+        fs::create_dir_all(proj.join("Live工程 Project/Ableton Project Info")).unwrap();
+        fs::write(proj.join("Live工程 Project/Live工程.als"), b"als").unwrap();
+        fs::write(proj.join("assets/audio/a.wav"), b"wav").unwrap();
+        fs::write(proj.join("proj.toe"), b"toe").unwrap();
+        let tpl = base.join("tpl");
+        fs::create_dir_all(&tpl).unwrap();
+        save_template_at(&tpl, &proj, "Live+TD").unwrap();
+        let t = tpl.join("Live+TD");
+        assert_eq!(fs::read(t.join("Live工程 Project/Live工程.als")).unwrap(), b"als");
+        assert!(t.join("Live工程 Project/Ableton Project Info").is_dir());
+        assert!(t.join("assets/audio").is_dir() && !t.join("assets/audio/a.wav").exists());
+        assert!(t.join("template.toe").is_file());
     }
 
     #[test]
